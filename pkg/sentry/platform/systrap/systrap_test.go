@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -30,6 +31,7 @@ import (
 	pkgcontext "gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -144,8 +146,8 @@ func TestSwitchThreadIDVisibility(t *testing.T) {
 			for !stop.Load() {
 				a1 := atomic.LoadUint64(&shared.AckedTime)
 
-				// The stub ThreadID must always be set first,
-				// and cleared last.
+				// The stub ThreadID must be set before AckedTime and remain
+				// valid until the Sentry clears it before the next Switch.
 				tid := atomic.LoadUint32(&shared.ThreadID)
 				state := shared.State.Get()
 
@@ -178,6 +180,311 @@ func TestSwitchThreadIDVisibility(t *testing.T) {
 		t.Errorf("sampler observed %d acked contexts with an invalid ThreadID; "+
 			"the stub published acked_time before ThreadID or cleared ThreadID "+
 			"before publishing the context state", n)
+	}
+}
+
+// ptraceAttach attaches to tid and waits until it stops with SIGSTOP.
+func ptraceAttach(tid int32) error {
+	if errno := hostsyscall.RawSyscallErrno(unix.SYS_PTRACE, unix.PTRACE_ATTACH, uintptr(tid), 0); errno != 0 {
+		return fmt.Errorf("PTRACE_ATTACH(%d) failed: %v", tid, errno)
+	}
+	for {
+		var ws unix.WaitStatus
+		_, err := unix.Wait4(int(tid), &ws, unix.WALL, nil)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("wait4(%d) after PTRACE_ATTACH failed: %v", tid, err)
+		}
+		if !ws.Stopped() {
+			return fmt.Errorf("wait4(%d) after PTRACE_ATTACH: unexpected status %#x", tid, ws)
+		}
+		if ws.StopSignal() == unix.SIGSTOP {
+			return nil
+		}
+		// Forward any unrelated signal delivered before SIGSTOP.
+		if errno := hostsyscall.RawSyscallErrno6(unix.SYS_PTRACE, unix.PTRACE_CONT, uintptr(tid), 0, uintptr(ws.StopSignal()), 0, 0); errno != 0 {
+			return fmt.Errorf("PTRACE_CONT(%d, %v) failed: %v", tid, ws.StopSignal(), errno)
+		}
+	}
+}
+
+// ptraceSingleStep advances a ptrace-stopped thread by one instruction,
+// delivering sig if non-zero, and returns the signal to forward on the next
+// step (0 for a normal SIGTRAP single-step stop).
+func ptraceSingleStep(tid int32, sig unix.Signal) (unix.Signal, error) {
+	if errno := hostsyscall.RawSyscallErrno6(unix.SYS_PTRACE, unix.PTRACE_SINGLESTEP, uintptr(tid), 0, uintptr(sig), 0, 0); errno != 0 {
+		return 0, fmt.Errorf("PTRACE_SINGLESTEP(%d, %v) failed: %v", tid, sig, errno)
+	}
+	for {
+		var ws unix.WaitStatus
+		_, err := unix.Wait4(int(tid), &ws, unix.WALL, nil)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("wait4(%d) after PTRACE_SINGLESTEP failed: %v", tid, err)
+		}
+		if !ws.Stopped() {
+			return 0, fmt.Errorf("wait4(%d) after PTRACE_SINGLESTEP: unexpected status %#x", tid, ws)
+		}
+		if ws.StopSignal() == unix.SIGTRAP {
+			return 0, nil
+		}
+		return ws.StopSignal(), nil
+	}
+}
+func ptraceDetach(tid int32, sig unix.Signal) {
+	hostsyscall.RawSyscallErrno6(unix.SYS_PTRACE, unix.PTRACE_DETACH, uintptr(tid), 0, uintptr(sig), 0, 0)
+}
+
+// ptraceContUntilSig resumes tid with PTRACE_CONT (delivering initSig if
+// non-zero) until tid stops with wantSig.
+func ptraceContUntilSig(tid int32, initSig, wantSig unix.Signal) error {
+	sig := initSig
+	for {
+		if errno := hostsyscall.RawSyscallErrno6(unix.SYS_PTRACE, unix.PTRACE_CONT, uintptr(tid), 0, uintptr(sig), 0, 0); errno != 0 {
+			return fmt.Errorf("PTRACE_CONT(%d, %v) failed: %v", tid, sig, errno)
+		}
+		var ws unix.WaitStatus
+		for {
+			_, err := unix.Wait4(int(tid), &ws, unix.WALL, nil)
+			if err == unix.EINTR {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("wait4(%d) after PTRACE_CONT failed: %v", tid, err)
+			}
+			break
+		}
+		if !ws.Stopped() {
+			return fmt.Errorf("wait4(%d) after PTRACE_CONT: unexpected status %#x", tid, ws)
+		}
+		if ws.StopSignal() == wantSig {
+			return nil
+		}
+		sig = ws.StopSignal()
+	}
+}
+
+// TestSwitchThreadIDNoCrossGenClobber deterministically reproduces the
+// cross-generation race where a stub thread (Stub A) is preempted immediately
+// after publishing ctx->state = ContextStateSyscall in switch_context(),
+// Sentry consumes the context and requeues it to another stub thread (Stub B),
+// and Stub A then resumes and executes the rest of switch_context().
+//
+// Stub A must NOT overwrite Stub B's ctx->thread_id with INVALID_THREAD_ID;
+// doing so causes interruptStub() to return errNoStubThread and kill the
+// subprocess (synthesizing SIGKILL to the guest process).
+func TestSwitchThreadIDNoCrossGenClobber(t *testing.T) {
+	_, as, pctx, ac := newSystrapTest(t)
+	s := as.(*subprocess)
+	mm := &testMemoryManager{as: as}
+	ctx := pkgcontext.Background()
+
+	// Warm up one Switch so sc and Stub A are initialized.
+	if si, _, err := pctx.Switch(ctx, mm, ac, 0); err != nil {
+		t.Fatalf("warmup Switch failed: %v (si: %v)", err, si)
+	}
+	ac.SetReturn(0)
+	sc := pctx.sharedContext.Load()
+
+	// Ensure a second sysmsg stub thread (Stub B) exists.
+	if err := s.createSysmsgThread(); err != nil {
+		t.Fatalf("createSysmsgThread failed: %v", err)
+	}
+	s.kickSysmsgMu.Lock()
+	s.numSysmsgThreads = maxSysmsgThreads
+	s.kickSysmsgMu.Unlock()
+
+	s.sysmsgThreadsMu.RLock()
+	var stubIDs []uint32
+	var stubs []*sysmsgThread
+	for id, st := range s.sysmsgThreads {
+		stubIDs = append(stubIDs, id)
+		stubs = append(stubs, st)
+	}
+	s.sysmsgThreadsMu.RUnlock()
+	if len(stubs) < 2 {
+		t.Fatalf("got %d sysmsg threads, want at least 2", len(stubs))
+	}
+	stubA := stubs[0]
+	stubBID, stubB := stubIDs[1], stubs[1]
+
+	type stepResult struct {
+		clobberedTID uint32
+		interruptErr error
+		skipErr      error
+		stepErr      error
+	}
+	done := make(chan stepResult, 1)
+
+	// All ptrace calls must execute on the same OS thread.
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		if err := ptraceAttach(stubA.thread.tid); err != nil {
+			done <- stepResult{stepErr: err}
+			return
+		}
+		var sigA unix.Signal
+		attachedA := true
+		defer func() {
+			if attachedA {
+				ptraceDetach(stubA.thread.tid, sigA)
+			}
+		}()
+
+		if err := ptraceAttach(stubB.thread.tid); err != nil {
+			done <- stepResult{stepErr: err}
+			return
+		}
+		var sigB unix.Signal
+		attachedB := true
+		defer func() {
+			if attachedB {
+				ptraceDetach(stubB.thread.tid, sigB)
+			}
+		}()
+
+		// Arm a hardware write watchpoint on ctx->state in Stub A's address
+		// space before starting Switch #1 so Stub A runs at full speed up to
+		// the exact store that publishes ctx->state != ContextStateNone in
+		// switch_context().
+		wpBeforeStore, err := ptraceSetWriteWatchpoint4(stubA.thread.tid, stubContextStateAddr(sc))
+		if err != nil {
+			done <- stepResult{skipErr: err}
+			return
+		}
+		wpArmed := true
+		defer func() {
+			if wpArmed && attachedA {
+				_ = ptraceClearWriteWatchpoint(stubA.thread.tid)
+			}
+		}()
+
+		// Generation 1: run Switch #1 while Stub B is paused so Stub A claims
+		// sc and stops right after publishing ctx->state in switch_context().
+		switch1Err := make(chan error, 1)
+		go func() {
+			_, _, err := pctx.Switch(ctx, mm, ac, 0)
+			switch1Err <- err
+		}()
+		for sc.state() != sysmsg.ContextStateNone || s.contextQueue.isEmpty() {
+			runtime.Gosched()
+		}
+		if atomic.LoadUint32(&s.contextQueue.numThreadsToWakeup) == 0 {
+			atomic.AddUint32(&s.contextQueue.numThreadsToWakeup, 1)
+		}
+		s.contextQueue.wakeupSysmsgThread()
+		if err := ptraceContUntilSig(stubA.thread.tid, sigA, unix.SIGTRAP); err != nil {
+			done <- stepResult{stepErr: fmt.Errorf("Stub A wait state watchpoint: %v", err)}
+			return
+		}
+		sigA = 0
+		if err := ptraceClearWriteWatchpoint(stubA.thread.tid); err != nil {
+			done <- stepResult{stepErr: err}
+			return
+		}
+		wpArmed = false
+		if wpBeforeStore {
+			// On arm64 the watchpoint traps before the store retires; step
+			// once so ctx->state is published while Stub A stops right before
+			// the next instruction in switch_context().
+			sigA, err = ptraceSingleStep(stubA.thread.tid, sigA)
+			if err != nil {
+				done <- stepResult{stepErr: err}
+				return
+			}
+		}
+		if sc.state() == sysmsg.ContextStateNone {
+			done <- stepResult{stepErr: fmt.Errorf("Stub A stopped on watchpoint but ctx->state is still ContextStateNone")}
+			return
+		}
+
+		// Wait for Switch #1 to finish consuming sc.
+		if err := <-switch1Err; err != nil {
+			done <- stepResult{stepErr: fmt.Errorf("Switch #1 failed: %v", err)}
+			return
+		}
+		ac.SetReturn(0)
+
+		// Generation 2: start Switch #2 while Stub A remains paused right
+		// after publishing ctx->state. Let Stub B claim sc and stop on SIGSYS
+		// before entering switch_context().
+		switch2Err := make(chan error, 1)
+		go func() {
+			_, _, err := pctx.Switch(ctx, mm, ac, 0)
+			switch2Err <- err
+		}()
+		for sc.state() != sysmsg.ContextStateNone || s.contextQueue.isEmpty() {
+			runtime.Gosched()
+		}
+		if atomic.LoadUint32(&s.contextQueue.numThreadsToWakeup) == 0 {
+			atomic.AddUint32(&s.contextQueue.numThreadsToWakeup, 1)
+		}
+		s.contextQueue.wakeupSysmsgThread()
+
+		if err := ptraceContUntilSig(stubB.thread.tid, sigB, unix.SIGSYS); err != nil {
+			done <- stepResult{stepErr: fmt.Errorf("Stub B wait SIGSYS: %v", err)}
+			return
+		}
+		sigB = unix.SIGSYS
+		if !sc.isAcked() || sc.threadID() != stubBID {
+			done <- stepResult{stepErr: fmt.Errorf("after Stub B SIGSYS: acked=%v tid=%#x want=%#x", sc.isAcked(), sc.threadID(), stubBID)}
+			return
+		}
+
+		// Resume Stub A so it finishes switch_context() and returns to
+		// get_context() (ThreadStateAsleep) while Stub B still owns sc. On
+		// buggy builds, Stub A writes INVALID_THREAD_ID into ctx->thread_id,
+		// clobbering Stub B.
+		ptraceDetach(stubA.thread.tid, sigA)
+		attachedA = false
+		deadline := time.Now().Add(5 * time.Second)
+		for stubA.msg.State.Get() != sysmsg.ThreadStateAsleep {
+			if time.Now().After(deadline) {
+				done <- stepResult{stepErr: fmt.Errorf("Stub A did not return to asleep state (state=%v)", stubA.msg.State.Get())}
+				return
+			}
+			runtime.Gosched()
+		}
+
+		var clobbered uint32
+		if tid := sc.threadID(); tid != stubBID {
+			clobbered = tid
+		}
+
+		// Verify interruptStub() still finds Stub B.
+		_, interruptErr := sc.interruptStub()
+
+		// Detach Stub B so Switch #2 can finish cleanly.
+		ptraceDetach(stubB.thread.tid, sigB)
+		attachedB = false
+		if err := <-switch2Err; err != nil && err != platform.ErrContextSignal {
+			done <- stepResult{clobberedTID: clobbered, interruptErr: interruptErr, stepErr: fmt.Errorf("Switch #2 failed: %v", err)}
+			return
+		}
+		done <- stepResult{clobberedTID: clobbered, interruptErr: interruptErr}
+	}()
+
+	res := <-done
+	if res.skipErr != nil {
+		t.Skipf("hardware watchpoints unavailable: %v", res.skipErr)
+	}
+	if res.stepErr != nil {
+		t.Fatalf("%v", res.stepErr)
+	}
+	if res.clobberedTID != 0 {
+		t.Errorf("stale Stub A clobbered Stub B's ThreadID (%d) to %#x (invalidThreadID=%#x)", stubBID, res.clobberedTID, invalidThreadID)
+	}
+	if res.interruptErr != nil {
+		t.Errorf("interruptStub() failed after Stub A resumed: %v", res.interruptErr)
+	}
+	if s.dead.Load() {
+		t.Errorf("subprocess was unexpectedly killed")
 	}
 }
 

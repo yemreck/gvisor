@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
 )
 
 // futexWakeCount wakes one waiter on addr and returns the number of woken
@@ -31,4 +32,10 @@ func futexWakeCount(t *testing.T, addr *uint32) int {
 		t.Fatalf("cannot wake futex: %v", errno)
 	}
 	return int(n)
+}
+
+// stubContextStateAddr returns the address of sc.shared.State inside the stub
+// process's address space.
+func stubContextStateAddr(sc *sharedContext) uintptr {
+	return stubContextRegion + uintptr(sc.contextID)*sysmsg.AllocatedSizeofThreadContextStruct + unsafe.Offsetof(sc.shared.State)
 }

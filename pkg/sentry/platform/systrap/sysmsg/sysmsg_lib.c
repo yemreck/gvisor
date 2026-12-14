@@ -406,8 +406,11 @@ struct thread_context* switch_context(struct sysmsg* sysmsg,
     atomic_sub(&queue->num_active_contexts, 1);
     store_release(&ctx->last_thread_id, sysmsg->thread_id);
     store_release(&ctx->state_changed_time, rdtsc());
+    // Publishing ctx->state hands ownership of ctx back to the Sentry; do not
+    // touch ctx->thread_id afterwards, or a delayed store after preemption can
+    // clobber the next stub thread's ID once Sentry requeues ctx. Sentry resets
+    // ThreadID to invalidThreadID before enqueueing ctx on the next Switch.
     store_release(&ctx->state, new_context_state);
-    store_release(&ctx->thread_id, INVALID_THREAD_ID);
     if (load_acquire(&ctx->sentry_fast_path) == 0) {
       int ret = sys_futex(&ctx->state, FUTEX_WAKE, 1, NULL, NULL, 0);
       if (ret < 0) {

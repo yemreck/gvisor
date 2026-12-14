@@ -129,6 +129,8 @@ go_test(
         "stubfilter_test.go",
         "systrap_test.go",
         "systrap_unsafe_test.go",
+        "systrap_watchpoint_amd64_unsafe_test.go",
+        "systrap_watchpoint_arm64_unsafe_test.go",
     ],
     embed = [":systrap"],
     # Stub processes unmap glibc's registered rseq area, so disable

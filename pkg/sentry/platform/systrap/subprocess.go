@@ -902,6 +902,10 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 	ctx := c.sharedContext.Load()
 	ctx.shared.Regs = regs.PtraceRegs
 	s.restoreArchSpecificState(ctx.shared, ac)
+	// Reset ThreadID while Sentry has exclusive ownership of ctx (after any
+	// ContextStateUnexpectedDeath handling from the previous switch, and before
+	// interrupts are enabled or ctx is placed onto the context queue).
+	ctx.setThreadID(invalidThreadID)
 
 	// Check for interrupts, and ensure that future interrupts signal the context.
 	if !c.interrupt.Enable() {
